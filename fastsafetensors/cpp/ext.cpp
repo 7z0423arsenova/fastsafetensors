@@ -123,6 +123,7 @@ static inline int munmap(void* addr, size_t /*length*/) {
 
 #include "gpu_compat.h"
 #include "ext.hpp"
+#include "io_uring_ring.hpp"
 
 #define ALIGN 4096
 // Windows and non-Linux POSIX lack O_DIRECT; a zero flag keeps every
@@ -1942,4 +1943,68 @@ PYBIND11_MODULE(__MOD_NAME__, m)
     pybind11::class_<cpp_metrics_t>(m, "cpp_metrics")
         .def(pybind11::init<>())
         .def_readwrite("bounce_buffer_bytes", &cpp_metrics_t::bounce_buffer_bytes);
+
+#ifdef __linux__
+    pybind11::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const fst_iouring::OsError& e) {
+            pybind11::tuple args = pybind11::make_tuple(e.err, e.what());
+            PyErr_SetObject(PyExc_OSError, args.ptr());
+        }
+    });
+
+    pybind11::class_<fst_iouring::CppIoUring>(m, "io_uring_ring")
+        .def(pybind11::init<int, int, bool, bool>(),
+             pybind11::arg("entries") = 64,
+             pybind11::arg("buffer_slots") = 64,
+             pybind11::arg("coop_taskrun") = true,
+             pybind11::arg("defer_taskrun") = false)
+        .def("register_dmabuf", &fst_iouring::CppIoUring::register_dmabuf,
+             pybind11::arg("dmabuf_fd"), pybind11::arg("target_fd"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("register_host", &fst_iouring::CppIoUring::register_host,
+             pybind11::arg("addr"), pybind11::arg("length"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("unregister", &fst_iouring::CppIoUring::unregister,
+             pybind11::arg("index"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("register_files", &fst_iouring::CppIoUring::register_files,
+             pybind11::arg("fds"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("unregister_files", &fst_iouring::CppIoUring::unregister_files,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("read_fixed", &fst_iouring::CppIoUring::read_fixed,
+             pybind11::arg("fd"), pybind11::arg("file_off"),
+             pybind11::arg("slot"), pybind11::arg("buf_addr"),
+             pybind11::arg("length"), pybind11::arg("fixed_file") = false)
+        .def("write_fixed", &fst_iouring::CppIoUring::write_fixed,
+             pybind11::arg("fd"), pybind11::arg("file_off"),
+             pybind11::arg("slot"), pybind11::arg("buf_addr"),
+             pybind11::arg("length"), pybind11::arg("fixed_file") = false)
+        .def("submit", &fst_iouring::CppIoUring::submit,
+             pybind11::arg("wait_nr") = 0,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("wait", &fst_iouring::CppIoUring::wait,
+             pybind11::arg("user_data"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("submit_read_runs", &fst_iouring::CppIoUring::submit_read_runs,
+             pybind11::arg("fd"), pybind11::arg("ops"),
+             pybind11::arg("queue_depth"), pybind11::arg("fixed_file") = false,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("wait_batch", &fst_iouring::CppIoUring::wait_batch,
+             pybind11::arg("user_datas"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("read_fixed_runs", &fst_iouring::CppIoUring::read_fixed_runs,
+             pybind11::arg("fd"), pybind11::arg("ops"),
+             pybind11::arg("queue_depth"), pybind11::arg("fixed_file") = false,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("close", &fst_iouring::CppIoUring::close)
+        .def_property_readonly("fd", &fst_iouring::CppIoUring::fd)
+        .def_property_readonly("pending", &fst_iouring::CppIoUring::pending)
+        .def_property_readonly("inflight", &fst_iouring::CppIoUring::inflight)
+        .def_property_readonly("buffer_slots", &fst_iouring::CppIoUring::buffer_slots)
+        .def_property_readonly("features", &fst_iouring::CppIoUring::features)
+        .def_property_readonly("setup_flags", &fst_iouring::CppIoUring::setup_flags);
+#endif
 }

@@ -100,6 +100,63 @@ class cpp_metrics:
 
     def __init__(self) -> None: ...
 
+class io_uring_ring:
+    fd: int
+    pending: int
+    inflight: int
+    buffer_slots: int
+    features: int
+    setup_flags: int
+
+    def __init__(
+        self,
+        entries: int = 64,
+        buffer_slots: int = 64,
+        coop_taskrun: bool = True,
+        defer_taskrun: bool = False,
+    ) -> None: ...
+    def register_dmabuf(self, dmabuf_fd: int, target_fd: int) -> int: ...
+    def register_host(self, addr: int, length: int) -> int: ...
+    def unregister(self, index: int) -> None: ...
+    def register_files(self, fds: list[int]) -> None: ...
+    def unregister_files(self) -> None: ...
+    def read_fixed(
+        self,
+        fd: int,
+        file_off: int,
+        slot: int,
+        buf_addr: int,
+        length: int,
+        fixed_file: bool = False,
+    ) -> int: ...
+    def write_fixed(
+        self,
+        fd: int,
+        file_off: int,
+        slot: int,
+        buf_addr: int,
+        length: int,
+        fixed_file: bool = False,
+    ) -> int: ...
+    def submit(self, wait_nr: int = 0) -> int: ...
+    def wait(self, user_data: int) -> int: ...
+    def submit_read_runs(
+        self,
+        fd: int,
+        ops: list[tuple[int, int, int, int]],
+        queue_depth: int,
+        fixed_file: bool = False,
+    ) -> list[int]: ...
+    def wait_batch(self, user_datas: list[int]) -> list[int]: ...
+    def read_fixed_runs(
+        self,
+        fd: int,
+        ops: list[tuple[int, int, int, int]],
+        queue_depth: int,
+        fixed_file: bool = False,
+    ) -> list[int]: ...
+    def close(self) -> None: ...
+
 def is_cuda_found() -> bool: ...
 def is_hip_found() -> bool: ...
 def ring_load_acquire(addr: int) -> int: ...

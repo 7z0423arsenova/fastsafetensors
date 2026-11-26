@@ -11,7 +11,7 @@ import struct
 
 import pytest
 
-from fastsafetensors.io_uring_dmabuf import IoUring
+from fastsafetensors.io_uring_dmabuf import IoUring, new_ring
 
 
 def test_ring_index_helpers_round_trip():
@@ -256,7 +256,91 @@ def _udmabuf(size):
     return fd, view
 
 
-def test_read_fixed_into_registered_dmabuf(tmp_dir):
+@pytest.mark.parametrize("backend", ["python", "cpp"])
+def test_ring_host_read_write_and_wrap(tmp_dir, backend):
+    """Both Python and C++ rings handle host READ_FIXED, wrap-around and errors."""
+    try:
+        ring = new_ring(entries=4, buffer_slots=2, backend=backend)
+    except (OSError, RuntimeError) as exc:
+        pytest.skip(f"{backend} io_uring unavailable: {exc}")
+    size = 64 * 1024
+    chunk = 4096
+    payload = os.urandom(size)
+    path = os.path.join(tmp_dir, f"ring-{backend}.bin")
+    with open(path, "wb") as f:
+        f.write(payload)
+    fd = os.open(path, os.O_RDONLY)
+    buf = mmap.mmap(-1, size)
+    try:
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        slot = ring.register_host(addr, size)
+        try:
+            ops = [(off, slot, addr + off, chunk) for off in range(0, size, chunk)]
+            if hasattr(ring, "read_fixed_runs"):
+                results = ring.read_fixed_runs(fd, ops, queue_depth=3)
+            else:
+                tokens = []
+                for off, s, baddr, length in ops:
+                    while ring.inflight + ring.pending >= 3:
+                        ring.submit(wait_nr=1)
+                    tokens.append(ring.read_fixed(fd, off, s, baddr, length))
+                ring.submit()
+                results = [ring.wait(t) for t in tokens]
+            assert results == [chunk] * len(ops)
+            assert buf[:] == payload
+        finally:
+            ring.unregister(slot)
+        with pytest.raises(OSError) as exc_info:
+            ring.register_dmabuf(-1, -1)
+        assert exc_info.value.errno in (errno.EBADF, errno.EINVAL, errno.EOPNOTSUPP)
+    finally:
+        ring.close()
+        buf.close()
+        os.close(fd)
+
+
+def test_cpp_ring_write_fixed_fixed_file_and_defer_taskrun(tmp_dir):
+    """Exercise C++-only paths: WRITE_FIXED, FIXED_FILE, and DEFER_TASKRUN."""
+    try:
+        ring = new_ring(entries=8, buffer_slots=2, backend="cpp", defer_taskrun=True)
+    except (OSError, RuntimeError) as exc:
+        pytest.skip(f"cpp io_uring unavailable: {exc}")
+    size = 32 * 1024
+    payload = os.urandom(size)
+    path = os.path.join(tmp_dir, "cpp-rw.bin")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+    os.ftruncate(fd, size)
+    wbuf = mmap.mmap(-1, size)
+    rbuf = mmap.mmap(-1, size)
+    try:
+        wbuf[:] = payload
+        waddr = ctypes.addressof(ctypes.c_char.from_buffer(wbuf))
+        raddr = ctypes.addressof(ctypes.c_char.from_buffer(rbuf))
+        wslot = ring.register_host(waddr, size)
+        rslot = ring.register_host(raddr, size)
+        ring.register_files([fd])
+        try:
+            ud = ring.write_fixed(0, 0, wslot, waddr, size, fixed_file=True)
+            ring.submit(wait_nr=1)
+            assert ring.wait(ud) == size
+
+            ops = [(off, rslot, raddr + off, 4096) for off in range(0, size, 4096)]
+            results = ring.read_fixed_runs(0, ops, queue_depth=4, fixed_file=True)
+            assert results == [4096] * len(ops)
+            assert rbuf[:] == payload
+        finally:
+            ring.unregister_files()
+            ring.unregister(rslot)
+            ring.unregister(wslot)
+    finally:
+        ring.close()
+        wbuf.close()
+        rbuf.close()
+        os.close(fd)
+
+
+@pytest.mark.parametrize("backend", ["python", "cpp"])
+def test_read_fixed_into_registered_dmabuf(tmp_dir, backend):
     """Register a real DMA-BUF and read a file into it with READ_FIXED.
 
     Runs where the kernel has io_uring DMA-BUF registered buffers for the
@@ -266,7 +350,7 @@ def test_read_fixed_into_registered_dmabuf(tmp_dir):
     if not os.access("/dev/udmabuf", os.R_OK | os.W_OK):
         pytest.skip("/dev/udmabuf is not accessible")
     size = 1 << 20
-    path = os.path.join(tmp_dir, "udmabuf-source.bin")
+    path = os.path.join(tmp_dir, f"udmabuf-source-{backend}.bin")
     payload = os.urandom(size)
     with open(path, "wb") as f:
         f.write(payload)
@@ -275,8 +359,8 @@ def test_read_fixed_into_registered_dmabuf(tmp_dir):
     except OSError:
         pytest.skip("test directory rejects O_DIRECT")
     try:
-        ring = IoUring(entries=4, buffer_slots=2)
-    except OSError as exc:
+        ring = new_ring(entries=16, buffer_slots=2, backend=backend)
+    except (OSError, RuntimeError) as exc:
         os.close(target)
         pytest.skip(f"io_uring unavailable: {exc}")
     dmabuf, view = _udmabuf(size)
@@ -285,14 +369,98 @@ def test_read_fixed_into_registered_dmabuf(tmp_dir):
             slot = ring.register_dmabuf(dmabuf, target)
         except OSError as exc:
             pytest.skip(f"kernel refused DMA-BUF registration: {exc}")
+        # Single full read
         user_data = ring.read_fixed(target, 0, slot, 0, size)
         ring.submit()
         res = ring.wait(user_data)
-        ring.unregister(slot)
         if res in (-errno.EOPNOTSUPP, -errno.EINVAL):
+            ring.unregister(slot)
             pytest.skip(f"file system has no DMA-BUF direct I/O: {res}")
         assert res == size
         assert view[:] == payload
+
+        # Multi-SQE chunked reads with ring wrap-around into DMA-BUF offsets
+        view[:] = b"\x00" * size
+        chunk = 64 * 1024
+        ops = [(off, slot, off, chunk) for off in range(0, size, chunk)]
+        if hasattr(ring, "read_fixed_runs"):
+            results = ring.read_fixed_runs(target, ops, queue_depth=4)
+        else:
+            tokens = []
+            for off, s, buf_off, length in ops:
+                while ring.inflight + ring.pending >= 4:
+                    ring.submit(wait_nr=1)
+                tokens.append(ring.read_fixed(target, off, s, buf_off, length))
+            ring.submit()
+            results = [ring.wait(t) for t in tokens]
+        ring.unregister(slot)
+        assert results == [chunk] * len(ops)
+        assert view[:] == payload
+    finally:
+        ring.close()
+        view.close()
+        os.close(dmabuf)
+        os.close(target)
+
+
+@pytest.mark.parametrize("backend", ["python", "cpp"])
+def test_read_fixed_into_registered_dmabuf_raw_blkdev(backend):
+    """Exercise IO_REGBUF_TYPE_DMABUF on a raw NVMe block device without FS patches.
+
+    Set FASTSAFETENSORS_DMABUF_TEST_BLKDEV=/dev/nvme0n1p1 (read-only) to run
+    on a mainline 7.4 kernel that has block/nvme DMA-BUF support but no XFS/ext4
+    patches.
+    """
+    blkdev = os.environ.get("FASTSAFETENSORS_DMABUF_TEST_BLKDEV", "").strip()
+    if not blkdev:
+        pytest.skip("FASTSAFETENSORS_DMABUF_TEST_BLKDEV not set")
+    if not os.access("/dev/udmabuf", os.R_OK | os.W_OK):
+        pytest.skip("/dev/udmabuf is not accessible")
+    size = 1 << 20
+    try:
+        target = os.open(blkdev, os.O_RDONLY | os.O_DIRECT)
+    except OSError as exc:
+        pytest.skip(f"cannot open {blkdev} with O_DIRECT: {exc}")
+    try:
+        ring = new_ring(entries=16, buffer_slots=2, backend=backend)
+    except (OSError, RuntimeError) as exc:
+        os.close(target)
+        pytest.skip(f"io_uring unavailable: {exc}")
+    dmabuf, view = _udmabuf(size)
+    try:
+        try:
+            slot = ring.register_dmabuf(dmabuf, target)
+        except OSError as exc:
+            pytest.skip(f"kernel refused DMA-BUF registration on {blkdev}: {exc}")
+        chunk = 64 * 1024
+        ops = [(off, slot, off, chunk) for off in range(0, size, chunk)]
+        if hasattr(ring, "read_fixed_runs"):
+            results = ring.read_fixed_runs(target, ops, queue_depth=8)
+        else:
+            tokens = []
+            for off, s, buf_off, length in ops:
+                while ring.inflight + ring.pending >= 8:
+                    ring.submit(wait_nr=1)
+                tokens.append(ring.read_fixed(target, off, s, buf_off, length))
+            ring.submit()
+            results = [ring.wait(t) for t in tokens]
+        ring.unregister(slot)
+        assert results == [chunk] * len(ops)
+        # Compare against an O_DIRECT host read so a mounted partition's
+        # dirty page cache does not disagree with direct NVMe DMA reads.
+        ref_buf = mmap.mmap(-1, size)
+        try:
+            ref_addr = ctypes.addressof(ctypes.c_char.from_buffer(ref_buf))
+            ref_slot = ring.register_host(ref_addr, size)
+            try:
+                ud = ring.read_fixed(target, 0, ref_slot, ref_addr, size)
+                ring.submit(wait_nr=1)
+                assert ring.wait(ud) == size
+            finally:
+                ring.unregister(ref_slot)
+            assert view[:] == ref_buf[:]
+        finally:
+            ref_buf.close()
     finally:
         ring.close()
         view.close()

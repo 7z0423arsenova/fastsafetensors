@@ -120,6 +120,7 @@ from ..io_uring_dmabuf import (
     dedicated_malloc,
     device_memcpy,
     device_scope,
+    new_ring,
     register_destination,
     release_dedicated,
     release_regions,
@@ -447,6 +448,7 @@ class DmabufFileCopier(CopierInterface):
         self, runs: List[Tuple[int, int]], dest_base: int, file_base: int, regions
     ) -> None:
         """Queue reads of ``runs`` so file offset ``file_base`` lands at ``dest_base``."""
+        ops: List[Tuple[int, int, int, int]] = []
         region_idx = 0
         for start, end in runs:
             count = start
@@ -456,17 +458,27 @@ class DmabufFileCopier(CopierInterface):
                     region_idx += 1
                 region = regions[region_idx]
                 req_len = min(end - count, self.io_bytes, region.dev_end - dest)
-                while self.ring.inflight + self.ring.pending >= self.queue_depth:
-                    self.ring.submit(wait_nr=1)
-                user_data = self.ring.read_fixed(
-                    self.fd,
-                    count,
-                    region.slot,
-                    region.buf_off + (dest - region.dev_start),
-                    req_len,
+                ops.append(
+                    (
+                        count,
+                        region.slot,
+                        region.buf_off + (dest - region.dev_start),
+                        req_len,
+                    )
                 )
-                self.reqs.append((user_data, count, req_len))
                 count += req_len
+        if not ops:
+            return
+        if hasattr(self.ring, "submit_read_runs"):
+            tokens = self.ring.submit_read_runs(self.fd, ops, self.queue_depth)
+            for user_data, (count, _slot, _buf_off, req_len) in zip(tokens, ops):
+                self.reqs.append((user_data, count, req_len))
+            return
+        for count, slot, buf_off, req_len in ops:
+            while self.ring.inflight + self.ring.pending >= self.queue_depth:
+                self.ring.submit(wait_nr=1)
+            user_data = self.ring.read_fixed(self.fd, count, slot, buf_off, req_len)
+            self.reqs.append((user_data, count, req_len))
 
     def _register(self, dest: int, length: int) -> List[RegisteredRegion]:
         try:
@@ -638,8 +650,14 @@ class DmabufFileCopier(CopierInterface):
         failures: List[str] = []
         data_end = self.metadata.size_bytes
         try:
-            for user_data, off, length in self.reqs:
-                res = self.ring.wait(user_data)
+            if hasattr(self.ring, "wait_batch") and self.reqs:
+                results = self.ring.wait_batch([u for u, _off, _len in self.reqs])
+                completed = zip(self.reqs, results)
+            else:
+                completed = (
+                    (req, self.ring.wait(req[0])) for req in self.reqs
+                )
+            for (_user_data, off, length), res in completed:
                 needed = max(0, min(data_end, off + length) - off)
                 if res < 0:
                     failures.append(
@@ -826,11 +844,11 @@ class DmabufFileCopier(CopierInterface):
         return tensors
 
 
-def _new_ring(queue_depth: int) -> IoUring:
+def _new_ring(queue_depth: int):
     entries = 1
     while entries < queue_depth * 2:
         entries <<= 1
-    return IoUring(entries=entries, buffer_slots=128)
+    return new_ring(entries=entries, buffer_slots=128)
 
 
 @register_copier_constructor("dmabuf", DmabufFileCopier)

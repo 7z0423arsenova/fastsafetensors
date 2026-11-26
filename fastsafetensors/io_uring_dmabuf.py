@@ -460,6 +460,47 @@ class IoUring:
             pass
 
 
+PyIoUring = IoUring
+CppIoUring = getattr(fstcpp, "io_uring_ring", None)
+
+
+def new_ring(
+    entries: int = 64,
+    buffer_slots: int = 64,
+    backend: Optional[str] = None,
+    *,
+    coop_taskrun: bool = True,
+    defer_taskrun: bool = False,
+):
+    """Create an io_uring instance using the C++ or Python ring backend.
+
+    Select explicitly via ``backend`` or ``FASTSAFETENSORS_DMABUF_RING``
+    (``cpp``, ``python``, or ``auto``). Defaults to ``cpp`` when the C++
+    extension provides ``io_uring_ring``.
+    """
+    choice = (
+        backend
+        if backend is not None
+        else os.environ.get("FASTSAFETENSORS_DMABUF_RING", "auto")
+    ).strip().lower()
+    if choice in ("", "auto", "cpp"):
+        if CppIoUring is not None:
+            return CppIoUring(
+                entries=entries,
+                buffer_slots=buffer_slots,
+                coop_taskrun=coop_taskrun,
+                defer_taskrun=defer_taskrun,
+            )
+        if choice == "cpp":
+            raise RuntimeError("C++ io_uring_ring backend is unavailable")
+        return PyIoUring(entries=entries, buffer_slots=buffer_slots)
+    if choice == "python":
+        return PyIoUring(entries=entries, buffer_slots=buffer_slots)
+    raise ValueError(
+        f"FASTSAFETENSORS_DMABUF_RING must be 'cpp', 'python' or 'auto', got {choice!r}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # DMA-BUF export of device memory
 # ---------------------------------------------------------------------------

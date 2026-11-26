@@ -652,12 +652,9 @@ class DmabufFileCopier(CopierInterface):
         try:
             if hasattr(self.ring, "wait_batch") and self.reqs:
                 results = self.ring.wait_batch([u for u, _off, _len in self.reqs])
-                completed = zip(self.reqs, results)
             else:
-                completed = (
-                    (req, self.ring.wait(req[0])) for req in self.reqs
-                )
-            for (_user_data, off, length), res in completed:
+                results = [self.ring.wait(u) for u, _off, _len in self.reqs]
+            for (_user_data, off, length), res in zip(self.reqs, results):
                 needed = max(0, min(data_end, off + length) - off)
                 if res < 0:
                     failures.append(

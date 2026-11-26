@@ -479,10 +479,14 @@ def new_ring(
     extension provides ``io_uring_ring``.
     """
     choice = (
-        backend
-        if backend is not None
-        else os.environ.get("FASTSAFETENSORS_DMABUF_RING", "auto")
-    ).strip().lower()
+        (
+            backend
+            if backend is not None
+            else os.environ.get("FASTSAFETENSORS_DMABUF_RING", "auto")
+        )
+        .strip()
+        .lower()
+    )
     if choice in ("", "auto", "cpp"):
         if CppIoUring is not None:
             return CppIoUring(
